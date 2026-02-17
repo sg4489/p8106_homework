@@ -1,0 +1,290 @@
+---
+title: "p8106_hw4_sg4489"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE)
+library(tidyverse)
+library(caret)
+library(rpart)
+library(rpart.plot)
+library(ranger)
+library(doParallel)
+library(gbm)
+
+set.seed(2025)
+
+college <- read_csv("College.csv") |>
+  select(-1)
+train_index <- createDataPartition(college$Outstate, p = 0.8, list = FALSE)
+train_data <- college[train_index, ]
+test_data  <- college[-train_index, ]
+
+ctrl <- trainControl(method = "cv", number = 10)  # 10-fold CV
+```
+
+## Problem 1: Build Tree-based Models Using the College Data
+
+### (a)  Build a regression tree on the training data to predict the response. Create a plot of the tree.
+
+```{r}
+rpart_fit <- train(
+  Outstate ~ ., 
+  data = train_data, 
+  method = "rpart",
+  tuneGrid = data.frame(cp = exp(seq(-6, 0, length = 100))),
+  trControl = ctrl
+)
+
+ggplot(rpart_fit, highlight = TRUE)
+```
+
+From the final model, we know that the best tuning parameter `cp` is `r rpart_fit$finalModel$tuneValue[[1]]`. And the following plot shows the final tree.
+
+```{r}
+rpart.plot(rpart_fit$finalModel)
+```
+
+```{r}
+pred_test <- predict(rpart_fit, newdata = test_data)
+test_rmse <- sqrt(mean((test_data$Outstate - pred_test)^2))
+```
+
+The regression tree achieved a test RMSE of `r round(test_rmse, 3)`.  
+
+### (b) Perform random forest on the training data. Report the variable importance and the test error.
+
+```{r}
+rf_grid <- expand.grid(
+  mtry = 1:16,
+  splitrule = "variance",
+  min.node.size = 1:6
+)
+
+# Set parallelism (use all cores - 1)
+cl <- makePSOCKcluster(parallel::detectCores() - 1)
+registerDoParallel(cl)
+
+rf_fit <- train(
+  Outstate ~ .,
+  data = train_data,
+  method = "ranger",
+  tuneGrid = rf_grid,
+  trControl = ctrl,
+  importance = "permutation"
+)
+
+# Stop parallel
+stopCluster(cl)
+registerDoSEQ()
+
+ggplot(rf_fit, highlight = TRUE) +
+  labs(title = "Random Forest Tuning (caret + ranger)") +
+  theme(plot.title = element_text(hjust = 0.5))
+```
+
+```{r}
+rf_fit$bestTune
+
+rf_final <- ranger(
+  Outstate ~ .,
+  data = train_data,
+  mtry = rf_fit$bestTune$mtry,
+  splitrule = rf_fit$bestTune$splitrule,
+  min.node.size = rf_fit$bestTune$min.node.size,
+  importance = "permutation",
+  scale.permutation.importance = TRUE
+)
+
+
+barplot(
+  sort(rf_final$variable.importance, decreasing = FALSE),
+  las = 2, horiz = TRUE, cex.names = 0.7,
+  col = colorRampPalette(c("cyan", "blue"))(19),
+  main = "Variable Importance (Random Forest)"
+)
+```
+
+```{r}
+rf_pred <- predict(rf_fit, newdata = test_data)
+rf_rmse <- sqrt(mean((test_data$Outstate - rf_pred)^2))
+cat("Random Forest test RMSE:", round(rf_rmse, 3), "\n")
+```
+
+We trained a random forest model using `caret` and the `ranger` engine with 10-fold cross-validation. The optimal tuning parameters were mtry = 5 and min.node.size = 2. The test RMSE was `r round(rf_rmse, 3)`. According to the variable importance plot, `Expend`, `Room.Board`, and `Apps` were the top three predictors of out-of-state tuition.  
+
+### (c) Perform boosting on the training data. Report the variable importance and the test error.  
+
+```{r}
+cl <- makePSOCKcluster(parallel::detectCores() - 1)
+registerDoParallel(cl)
+
+gbm_grid <- expand.grid(
+  n.trees = c(2000, 3000, 4000, 5000),
+  interaction.depth = 1:5,
+  shrinkage = seq(0.001, 0.005, by = 0.002),
+  n.minobsinnode = 5:10
+)
+
+gbm_fit <- train(
+  Outstate ~ .,
+  data = train_data,
+  method = "gbm",
+  tuneGrid = gbm_grid,
+  trControl = ctrl,
+  verbose = FALSE
+)
+
+stopCluster(cl)
+registerDoSEQ()
+
+ggplot(gbm_fit, highlight = TRUE) +
+  labs(title = "Boosting Tuning Results (CV)") +
+  theme(plot.title = element_text(hjust = 0.5))
+
+gbm_fit$bestTune
+```
+
+```{r}
+gbm_imp <- varImp(gbm_fit)
+plot(gbm_imp, top = 15, main = "Variable Importance (Boosting)")
+```
+
+```{r}
+gbm_pred <- predict(gbm_fit, newdata = test_data)
+
+gbm_rmse <- sqrt(mean((test_data$Outstate - gbm_pred)^2))
+cat("Test RMSE (Boosting):", round(gbm_rmse, 2), "\n")
+```
+
+We trained a gradient boosting model using the `caret` package with 10-fold cross-validation. The best tuning parameters were:  
+- n.trees = 2000  
+- interaction.depth = 5  
+- shrinkage = 0.003  
+- n.minobsinnode = 9
+
+The test RMSE was 1663.06, indicating improved predictive performance compared to the regression tree. According to the variable importance plot, `Expend`, `Room.Board`, and `Grad.Rate` were the top predictors of out-of-state tuition.
+
+## Problem 2
+
+```{r}
+auto_data <- read_csv("auto.csv", show_col_types = FALSE) |>
+  mutate(mpg_cat = factor(mpg_cat, levels = c("low", "high")))
+
+auto_index <- createDataPartition(auto_data$mpg_cat, p = 0.7, list = FALSE)
+train_auto <- auto_data[auto_index, ]
+test_auto  <- auto_data[-auto_index, ]
+```
+
+### (a) Build a classification tree using the training data, with mpg cat as the response. Which tree size corresponds to the lowest cross-validation error? Is this thesame as the tree size obtained using the 1 SE rule?
+
+```{r}
+set.seed(2025)
+ctrl <- trainControl(method = "cv", number = 10, classProbs = TRUE)
+
+tree_fit <- train(
+  mpg_cat ~ .,
+  data = train_auto,
+  method = "rpart",
+  metric = "Accuracy",
+  tuneGrid = data.frame(cp = exp(seq(-6, -2, length = 50))),
+  trControl = ctrl
+)
+
+ggplot(tree_fit, highlight = TRUE) +
+  labs(title = "Classification Tree CV Accuracy vs cp") +
+  theme(plot.title = element_text(hjust = 0.5))
+
+rpart.plot(tree_fit$finalModel)
+```
+
+```{r}
+full_tree <- rpart(
+  formula = mpg_cat ~ .,
+  data = train_auto,
+  control = rpart.control(cp = 0)
+)
+
+cp_table <- printcp(full_tree)
+
+# cp table(include SE)
+plotcp(full_tree, main = "cp Table for 1-SE Rule")
+```
+
+```{r}
+min_row <- which.min(cp_table[, "xerror"])
+min_cp  <- cp_table[min_row, "CP"]
+se_cp   <- cp_table[min_row, "xerror"] + cp_table[min_row, "xstd"]
+
+se_cp_val <- cp_table[cp_table[, "xerror"] < se_cp, "CP"][1]
+
+pruned_tree <- prune(full_tree, cp = se_cp_val)
+rpart.plot(pruned_tree)
+```
+
+We built a classification tree for `mpg_cat` using 10-fold cross-validation. The complexity parameter (cp) value that minimized the cross-validation error corresponds to a tree of size 5, as indicated by `nsplit = 4` in the `printcp()` table.
+
+Using the 1-SE rule, we selected a simpler tree with size 2 (`nsplit = 1`), which falls within one standard error of the minimum error.
+
+This suggests that while the larger tree yields the lowest cross-validation error, the smaller tree may generalize better by avoiding overfitting.
+
+### (b)  Perform boosting on the training data and report the variable importance. Report the test data performance.  
+
+```{r}
+ctrl_boost <- trainControl(
+  method = "cv",
+  number = 10,
+  classProbs = TRUE,
+  summaryFunction = twoClassSummary
+)
+
+cl <- makePSOCKcluster(parallel::detectCores() - 1)
+registerDoParallel(cl)
+
+gbm_grid <- expand.grid(
+  n.trees = c(2000, 3000, 4000, 5000),
+  interaction.depth = 1:6,
+  shrinkage = c(0.0005, 0.001, 0.002),
+  n.minobsinnode = 1
+)
+
+gbm_fit <- train(
+  mpg_cat ~ .,
+  data = train_auto,
+  method = "gbm",
+  trControl = ctrl_boost,
+  tuneGrid = gbm_grid,
+  metric = "ROC",
+  distribution = "adaboost",
+  verbose = FALSE
+)
+
+stopCluster(cl)
+registerDoSEQ()
+
+ggplot(gbm_fit, highlight = TRUE) +
+  labs(title = "Boosting CV ROC vs Tree Depth / Shrinkage") +
+  theme(plot.title = element_text(hjust = 0.5))
+```
+
+```{r}
+gbm_pred <- predict(gbm_fit, newdata = test_auto, type = "raw")
+
+error_rate <- mean(gbm_pred != test_auto$mpg_cat)
+cat("Test error rate:", round(error_rate, 3), "\n")
+```
+
+```{r}
+summary(gbm_fit$finalModel, las = 2, cBars = 20, cex.names = 0.6)
+
+imp_table <- summary(gbm_fit$finalModel)
+knitr::kable(imp_table, digits = 3, caption = "Variable importance from boosting model")
+```
+
+We trained a boosting model on the training data using 10-fold cross-validation. The best tuning parameters were:
+- n.trees = 4000  
+- interaction.depth = 3  
+- shrinkage = 0.002  
+
+According to the variable importance plot, the most influential variables were `displacement`, `weight`, and `year`. The boosting model achieved a test error rate of 0.043.  

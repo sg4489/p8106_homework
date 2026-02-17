@@ -1,0 +1,292 @@
+---
+title: "P8106 Homework 3"
+author: "Shangzi Gao (sg4489)"
+output: 
+  pdf_document:
+    toc: true
+    toc_depth: 4
+    keep_tex: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE)
+```
+
+```{r, message=FALSE}
+library(tidyverse)
+library(caret)
+library(car)
+library(earth)
+library(MASS)
+library(pROC)
+library(ggplot2)
+library(corrplot)
+library(tidyverse)
+
+set.seed(2025)
+
+auto_data <- read_csv("auto.csv", show_col_types = FALSE)
+
+auto_data <- auto_data %>%
+  mutate(
+    mpg_cat = factor(mpg_cat, levels = c("high", "low")),  # Binary classifi
+    origin = factor(origin),        # categ: 1 = Am, 2 = Eu, 3 = Jp
+    cylinders = factor(cylinders)
+  )
+```
+
+```{r split_dataset}
+train_index <- createDataPartition(auto_data$mpg_cat, p = 0.7, list = FALSE)
+train_data <- auto_data[train_index, ]
+test_data  <- auto_data[-train_index, ]
+```
+
+### (a) Logistic Regression 
+
+```{r}
+cv_ctrl <- trainControl(
+  method = "repeatedcv",
+  number = 10,
+  repeats = 5,
+  summaryFunction = twoClassSummary,
+  classProbs = TRUE
+)
+```
+
+```{r}
+logit_model <- train(
+  mpg_cat ~ .,
+  data = train_data,
+  method = "glm",
+  family = "binomial",
+  trControl = cv_ctrl,
+  metric = "ROC"
+)
+summary(logit_model)
+```
+
+#### Identify Redundant Predictors
+
+From summary above, the large standard error and non-significant p-value for `cylinders5` suggest it's likely redundant or involved in perfect separation, possibly due to too few observations.   
+The high significance for `displacement` and the borderline significance for `origin2` and `origin3` also hint at multicollinearity.  
+
+Now Let me check them.  
+
+```{r}
+train_data %>%
+  count(cylinders, mpg_cat) %>%
+  pivot_wider(names_from = mpg_cat, values_from = n, values_fill = 0) %>%
+  knitr::kable(caption = "Cylinders vs mpg_cat")
+```
+
+```{r}
+corr_matrix <- cor(model.matrix(mpg_cat ~ ., train_data)[, -1])
+corrplot(corr_matrix, type = "upper", tl.col = "red", tl.cex = 1.2)
+vif_values <- vif(logit_model$finalModel)
+vif_values
+```
+
+The correlation plot shows strong multicollinearity among `cylinders`, `displacement`, and `weight`. The VIF values for `weight` exceed 5, while `cylinders` and `displacement` exceed 10. These would be redundant predictors in the logistic regression model.  
+
+### (b) MARS Model  
+
+```{r}
+mars_grid <- expand.grid(
+  degree = 1:4, 
+  nprune = seq(2, 20)
+)
+mars_model <- train(
+  mpg_cat ~ .,
+  data = train_data,
+  method = "earth",
+  trControl = cv_ctrl,
+  metric = "ROC",
+  tuneGrid = mars_grid
+)
+plot(mars_model)
+summary(mars_model$finalModel)
+mars_model$bestTune
+```
+
+#### MARS versus Logistic
+
+```{r test_set}
+# Logistic regression
+logit_pred <- predict(logit_model, newdata = test_data)
+logit_prob <- predict(logit_model, newdata = test_data, type = "prob")
+
+# MARS
+mars_pred <- predict(mars_model, newdata = test_data)
+mars_prob <- predict(mars_model, newdata = test_data, type = "prob")
+
+# Confusion matrix
+confusionMatrix(logit_pred, test_data$mpg_cat, positive = "high")
+confusionMatrix(mars_pred, test_data$mpg_cat, positive = "high")
+
+# ROC curves
+logit_roc <- roc(test_data$mpg_cat, logit_prob$high)
+mars_roc  <- roc(test_data$mpg_cat, mars_prob$high)
+
+plot(logit_roc, col = "blue", main = "ROC Curve Comparison")
+lines(mars_roc, col = "red")
+legend("bottomright", legend = c("Logistic", "MARS"),
+       col = c("blue", "red"), lwd = 2)
+
+# AUC
+auc(logit_roc)
+auc(mars_roc)
+```
+
+- AUC is slightly higher for MARS (0.9777) than logistic regression (0.9703), indicating slightly better discrimination ability.
+
+- Sensitivity is higher for MARS (0.9828 vs. 0.9483), meaning MARS better identifies "high" mpg cars.
+
+- Specificity is slightly lower for MARS (0.8448 vs. 0.8793), suggesting more false positives.
+
+- Kappa is identical (0.8276), showing both models agree similarly well with the actual classes.
+
+- Accuracy and Balanced Accuracy are the same (0.9138) for both models. 
+
+- The red curve (MARS) consistently lies above or matches the blue curve (Logistic) at most thresholds, visually confirming the slightly better performance of MARS. 
+
+While logistic regression shows slightly better specificity, MARS provides a modest performance gain in terms of AUC and sensitivity.  
+
+### (c) Linear Discriminant Analysis
+
+```{r}
+lda_fit <- train(
+  mpg_cat ~ .,
+  data = train_data,
+  method = "lda",
+  metric = "ROC",
+  trControl = cv_ctrl
+)
+
+lda_final <- lda_fit$finalModel
+summary(lda_final)
+summary(lda_fit$results)
+lda_fit$results$ROC 
+lda_probs <- predict(lda_fit, newdata = test_data, type = "prob")[, 2]
+lda_roc <- pROC::roc(
+  response = test_data$mpg_cat,
+  predictor = lda_probs,
+  levels = c("low", "high"),
+  direction = ">"
+)
+```
+
+```{r}
+lda_pred <- predict(lda_fit, newdata = train_data, type = "raw")
+
+lda_pred <- factor(lda_pred, levels = levels(train_data$mpg_cat))
+
+# Confusion matrix
+confusionMatrix(
+  data = lda_pred,
+  reference = train_data$mpg_cat,
+  positive = "high"
+)
+```
+
+####  Linear Discriminant(s)
+
+```{r}
+lda_proj <- predict(lda_fit, newdata = train_data)
+
+lda_fit_plot <- MASS::lda(mpg_cat ~ ., data = train_data)
+plot(lda_fit_plot, dimen = 1, col = as.numeric(train_data$mpg_cat))
+```
+
+### (d) Model Selection
+
+I choose MARS model to predict the response variable base on ROC(AUC) plot and resample results.  
+
+To get a better sense of how each model performs, I first plotted their ROC curves and reported the AUC value.  
+
+```{r}
+auc <- c(auc(logit_roc), auc(mars_roc), auc(lda_roc))
+modelNames <- c("logit", "mars", "lda")
+
+ggroc(list(logit_roc, mars_roc, lda_roc), legacy.axes = TRUE) +
+  scale_color_discrete(
+    labels = paste0(modelNames, " (", round(auc, 3), ")"),
+    name = "Models (AUC)"
+  ) +
+  geom_abline(intercept = 0, slope = 1, color = "grey") +
+  theme_minimal()
+```
+
+The plot shows that the mars model has the highest AUC (0.978), slightly outperforming lda (0.963) and logit (0.970).  
+
+Next, I wanted to take a closer look at how stable these models are across different training samples. So, I used resampling to compare their average performance over multiple iterations.  
+
+```{r}
+model_resamples <- resamples(list(
+  logit = logit_model,
+  mars = mars_model,
+  lda = lda_fit
+))
+
+summary(model_resamples)
+
+bwplot(model_resamples, metric = "ROC")
+dotplot(model_resamples)
+```
+
+Based on the resampling results, all three models—logit, MARS, and LDA—perform well with high ROC (AUC) scores, indicating strong predictive ability. Among them, the MARS model stands out slightly with the highest mean AUC and the best average sensitivity, meaning it’s particularly good at identifying the positive class.  
+
+In terms of specificity, the logit model does best, showing it’s better at recognizing the negative class. However, the logit model also has more variability across resamples, with some noticeable outliers, while MARS and LDA show more stable performance overall.
+
+Taking everything into account—accuracy, sensitivity, specificity, and consistency—MARS appears to be the most reliable model for predicting the response variable.  
+
+#### Threshold Selection 
+
+```{r}
+prob_df <- predict(mars_model, newdata = train_data, type = "prob")
+colnames(prob_df)
+mars_pred_prob <- prob_df[, 1]
+get_metrics <- function(threshold) {
+  pred_class <- factor(ifelse(mars_pred_prob > threshold, "high", "low"),
+                       levels = c("low", "high"))
+  cm <- confusionMatrix(pred_class, train_data$mpg_cat, positive = "high")
+  data.frame(
+    Threshold = threshold,
+    Accuracy = cm$overall["Accuracy"],
+    Sensitivity = cm$byClass["Sensitivity"],
+    Specificity = cm$byClass["Specificity"]
+  )
+}
+
+thresholds <- seq(0.3, 0.7, by = 0.05)
+metrics_df <- do.call(rbind, lapply(thresholds, get_metrics))
+
+knitr::kable(metrics_df, digits = 3, caption = "Model performance across different thresholds")
+```
+
+I tested several thresholds to see how they affect the model’s performance. When the threshold is low (like 0.30–0.40), sensitivity is really high, but specificity takes a hit—so the model catches almost all positives but with more false positives.  
+
+As I increase the threshold to around 0.45–0.50, accuracy stays high and I get a better balance between sensitivity and specificity. This range seems to offer the best trade-off overall.  
+
+Pushing the threshold even higher boosts specificity, but sensitivity drops off. Depending on the use case, I’d go with 0.50 as the most balanced option.  
+
+```{r}
+mars_pred_prob <- predict(mars_model, newdata = train_data, type = "prob")[, "high"]
+
+# 0.5 threshold
+mars_pred_class <- factor(ifelse(mars_pred_prob > 0.5, "high", "low"),
+                          levels = c("low", "high"))
+
+# Confusion matrix
+mars_conf_mat <- confusionMatrix(
+  data = mars_pred_class,
+  reference = train_data$mpg_cat,
+  positive = "high"
+)
+mars_conf_mat
+```
+
+With a threshold of 0.5, the MARS model shows strong and balanced performance. It achieves an overall accuracy of 92.03%, with a sensitivity of 95.65% (catching most "high" cases) and specificity of 88.41% (correctly identifying "low" cases).
+
+The Kappa statistic, which adjusts for agreement occurring by chance, is 0.84—a value generally considered to signify strong agreement. This means the model's predictions align well with the true outcomes, beyond what we'd expect randomly.
+
+Together, these metrics suggest that the model is both accurate and consistent across both classes, and performs reliably at the 0.5 threshold.

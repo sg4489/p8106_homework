@@ -1,0 +1,209 @@
+---
+title: "hw1_az2852"
+output: html_document
+date: "2025-02-18"
+---
+
+```{r}
+set.seed(2)  # Ensures reproducibility
+```
+
+```{r setup}
+library(tidyverse)
+library(glmnet)
+library(corrplot)
+library(caret)
+library(tidymodels)
+library(pls)
+library(plotmo)
+library(ggrepel)
+```
+
+```{r}
+training_data = read_csv("./data/housing_training.csv") %>% 
+  drop_na()
+testing_data = read_csv("./data/housing_test.csv") %>% 
+  drop_na()
+```
+
+```{r}
+# matrix of predictors (glmnet uses input matrix)
+x <- model.matrix(Sale_Price ~ ., training_data)[,-1]
+# vector of response
+y <- training_data[["Sale_Price"]]
+```
+
+```{r}
+# fit the lasso regression (alpha = 1) with a sequence of lambdas
+lasso.mod <- glmnet(x = x, y = y, 
+                    standardize = TRUE,
+                    alpha = 1, 
+                    lambda = exp(seq(10, -5, length = 100)))
+```
+
+```{r}
+mat.coef <- coef(lasso.mod)
+dim(mat.coef)
+```
+
+### Trace plot
+
+```{r}
+plot_glmnet(lasso.mod, xvar = "rlambda", label = 26)
+```
+### Cross-validation
+```{r}
+cv.lasso <- cv.glmnet(x, y, 
+                      alpha = 1, 
+                      lambda = exp(seq(10, -5, length = 100)))
+
+plot(cv.lasso)
+
+abline(h = (cv.lasso$cvm + cv.lasso$cvsd)[which.min(cv.lasso$cvm)], col = 4, lwd = 2)
+
+cat("the selected lambda using min CV MSE is", cv.lasso$lambda.min, "\n")
+cat("the selected lambda using the 1SE rule is", cv.lasso$lambda.1se, "\n")
+```
+The test error on housing_test.csv.
+```{r}
+# make prediction
+lasso_preds = predict(cv.lasso, newx = model.matrix(Sale_Price ~ ., testing_data)[,-1], 
+             s = "lambda.1se", type = "response")
+# calculate prediction error using rmse as the metric
+y_true <- testing_data[["Sale_Price"]]
+
+mse_lasso_1se <- mean((y_true - lasso_preds)^2)  # Mean Squared Error
+rmse_lasso_1se = sqrt(mse_lasso_1se)
+
+cat("Test RMSE for the 1se rule:", rmse_lasso_1se, "\n")
+```
+
+```{r}
+# make prediction
+lasso_preds = predict(cv.lasso, newx = model.matrix(Sale_Price ~ ., testing_data)[,-1], 
+             s = "lambda.min", type = "response")
+# calculate prediction error using rmse as the metric
+y_true <- testing_data[["Sale_Price"]]
+
+mse_lasso_min <- mean((y_true - lasso_preds)^2)  # Mean Squared Error
+rmse_lasso_min = sqrt(mse_lasso_min)
+
+cat("Test RMSE for minimum CV error:", rmse_lasso_min, "\n")
+```
+
+The number of predictors retained when using the 1SE rule:
+```{r}
+lasso_coefs_1se = predict(cv.lasso, s = cv.lasso$lambda.1se, type = "coefficients") 
+num_predictors = sum(lasso_coefs_1se[-1] != 0)
+
+cat("Number of predictors retained when using the 1SE rule:", num_predictors, "\n")
+```
+Again, use glmnet (or caret later in part (e)).
+```{r}
+ctrl1 <- trainControl(method = "cv", number = 10)
+
+enet.fit <- train(Sale_Price ~ .,
+                  data = training_data,
+                  method = "glmnet",
+                  tuneGrid = expand.grid(alpha = seq(0, 1, length = 21), 
+                                         lambda = exp(seq(6, 0, length = 100))),
+                  trControl = ctrl1)
+#optimal tuning parameters based on CV
+enet.fit$bestTune
+
+enet.pred <- predict(enet.fit, newdata = testing_data)
+# test error
+mse_enet = mean((enet.pred - testing_data[["Sale_Price"]])^2)
+rmse_enet = sqrt(mse_enet)
+
+cat("Test RMSE:", rmse_enet, "\n")
+```
+```{r}
+myCol <- rainbow(25)
+myPar <- list(superpose.symbol = list(col = myCol),
+              superpose.line = list(col = myCol))
+
+plot(enet.fit, par.settings = myPar, xTrans = log)
+```
+Is it possible to apply the 1SE rule to select the tuning parameters for elastic net? 
+
+Yes, the 1SE rule is applicable to elastic net tuning when using `caret`, but it requires manual extraction of the largest lambda within 1SE of the minimum RMSE. After applying the 1SE rule to our trained elastic net model, we obtained the following results:
+```{r}
+# Extract tuning results
+tune_results <- enet.fit$results
+
+# Identify the lambda with minimum RMSE
+best_row <- tune_results[which.min(tune_results$RMSE), ]
+RMSE_min <- best_row$RMSE
+SE_min <- best_row$RMSESD  # Standard error of RMSE
+
+# Find the largest lambda where RMSE is within 1SE of RMSE_min
+valid_lambdas <- tune_results[tune_results$RMSE <= (RMSE_min + SE_min), ]
+lambda_1se <- max(valid_lambdas$lambda)
+
+# Extract corresponding alpha
+best_alpha_1se <- valid_lambdas[valid_lambdas$lambda == lambda_1se, "alpha"]
+
+# Print selected parameters
+cat("Lambda (1SE Rule):", lambda_1se, "\n")
+cat("Alpha (corresponding to 1SE Lambda):", best_alpha_1se, "\n")
+```
+Since multiple alpha values correspond to the chosen lambda, further selection may be necessary based on additional model performance metrics or domain knowledge.
+
+(c) Fit a partial least squares model on the training data and report the test error. How many components are included in your model?
+```{r}
+x2 <- model.matrix(Sale_Price ~ .,testing_data)[, -1]
+y2 <- testing_data[["Sale_Price"]]
+
+pls_mod <- plsr(Sale_Price ~ ., 
+                data = training_data, 
+                scale = TRUE,  
+                validation = "CV")
+summary(pls_mod)
+
+# plot cross-validated MSEP for PLS
+validationplot(pls_mod, val.type = "MSEP", legendpos = "topright")
+
+# determine the optimal number of components
+cv_mse <- RMSEP(pls_mod)
+ncomp_cv <- which.min(cv_mse$val[1,,]) - 1
+
+cat("The optimal number of component is", ncomp_cv, "\n") 
+
+# calculate test error
+predy2_pls <- predict(pls_mod, newdata = testing_data, 
+                      ncomp = ncomp_cv)
+
+mse_pls = mean((y2 - predy2_pls)^2)
+rmse_pls = sqrt(mse_pls)
+
+cat("The test rmse is", rmse_pls, "\n") 
+```
+(d) Choose the best model for predicting the response and explain your choice.
+Among the models selected using lasso, elastic net, and PLS, the lasso model seems to to be the best since it has the lowest test error (MSE and RMSE).
+```{r}
+performance_summary <- data.frame(
+  Model = c("lasso", "enet", "pls"),
+  RMSE = c(rmse_lasso_1se, rmse_enet, rmse_pls),
+  MSE = c(mse_lasso_1se, mse_enet, mse_pls)
+)
+
+performance_summary
+```
+
+(e) If R package “caret” was used for the lasso in (a), retrain this model using R package “glmnet”, and vice versa. Compare the selected tuning parameters between the two software approaches. Should there be discrepancies in the chosen parameters, discuss potential reasons for these differences.
+We used `glmnet` in (a) so we use `caret` here.
+```{r}
+lasso.fit <- train(Sale_Price ~ .,
+                   data = training_data,
+                   method = "glmnet",
+                   tuneGrid = expand.grid(alpha = 1, 
+                                          lambda = exp(seq(10, -5, length = 100))),
+                   trControl = ctrl1)
+plot(lasso.fit, xTrans = log)
+
+lasso.fit$bestTune
+```
+The best tuning parameter selected was different from that in part(a). The best lambda selected using `glmnet` was `r cv.lasso$lambda.min`, whereas the lambda selected using `caret` was `r lasso.fit$bestTune$lambda`. There shouldn't be differences given that we have used the grid for lambdas and the same cv method (10-fold). However, there could be instability in the cv process, which might have lead to the different results.
+
+

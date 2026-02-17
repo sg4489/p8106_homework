@@ -1,0 +1,120 @@
+---
+title: 'Homework 2'
+author: 'sg4489'
+output: pdf_document
+---
+
+```{r, warning=FALSE, message=FALSE}
+library(tidyverse)
+library(ggplot2)
+library(splines)
+library(earth)
+library(mgcv)
+library(caret)
+
+set.seed(2025)
+
+college <- read.csv("College.csv") %>% select(-College)
+
+train_index <- createDataPartition(college$Outstate, p = 0.8, list = FALSE)
+train_data <- college[train_index, ]
+test_data <- college[-train_index, ]
+```
+
+### (a)
+
+```{r}
+df_values <- seq(3, 10, by = 1)
+
+plot(train_data$perc.alumni, train_data$Outstate, 
+     main = "Smoothing Spline Fits for Different Degrees of Freedom",
+     xlab = "Percentage of Alumni Who Donate", ylab = "Out-of-State Tuition",
+     pch = 16, col = "gray", cex = 0.5)
+
+for (df in df_values) {
+  smooth_spline_fit <- smooth.spline(train_data$perc.alumni, train_data$Outstate, df = df)
+  lines(smooth_spline_fit, col = rainbow(length(df_values))[df - 2], lwd = 2)
+}
+
+legend("topright", legend = paste("df =", df_values), 
+       col = rainbow(length(df_values)), lwd = 2, cex = 0.8)
+
+best_df <- 6  
+
+best_spline <- smooth.spline(train_data$perc.alumni, train_data$Outstate, df = best_df)
+plot(train_data$perc.alumni, train_data$Outstate, 
+     main = paste("Best Smoothing Spline (df =", best_df, ")"),
+     xlab = "Percentage of Alumni Who Donate", ylab = "Out-of-State Tuition",
+     pch = 16, col = "gray", cex = 0.5)
+lines(best_spline, col = "red", lwd = 2)
+```
+
+Lower degrees of freedom (df = 3-4) produce a smooth but overly simplistic curve that misses important variations in the data, while higher values (df = 9-10) create a more flexible fit that starts to follow small fluctuations too closely. A moderate choice (df = 5-7) seems to strike a good balance, capturing the general trend without unnecessary complexity.  
+
+Based on this, df = 6 appears to be the best option. It follows the overall pattern of the data while avoiding excessive wiggles. The final fitted curve reflects the upward trend in tuition as alumni donations increase, without overreacting to minor variations.  
+
+### (b)
+
+```{r}
+library(gridExtra) 
+mars_control <- trainControl(method = "cv", number = 10)
+mars_grid <- expand.grid(degree = 1:5, nprune = 2:15)
+
+mars_model <- train(
+  Outstate ~ ., 
+  data = train_data, 
+  method = "earth",
+  tuneGrid = mars_grid, 
+  trControl = mars_control
+)
+
+ggplot(mars_model)
+best_mars_model <- mars_model$bestTune
+print(best_mars_model)
+
+mars_coefficients <- coef(mars_model$finalModel)
+print(mars_coefficients)
+
+p1 <- pdp::partial(mars_model, pred.var = "Expend", grid.resolution = 10) %>% autoplot()
+
+p2 <- pdp::partial(mars_model, pred.var = c("Enroll", "Expend"), grid.resolution = 10) %>%
+  pdp::plotPartial(levelplot = FALSE, zlab = "yhat", drape = TRUE, screen = list(z = 20, x = -60))
+
+grid.arrange(p1, p2, ncol = 2)
+mars_predictions <- predict(mars_model, newdata = test_data)
+
+
+mars_mse <- mean((mars_predictions - test_data$Outstate)^2)
+print(paste("Test MSE for MARS model:", round(mars_mse, 2)))
+```
+
+### (c)
+
+```{r}
+gam_model <- gam(
+  Outstate ~ s(Apps) + s(Accept) + s(Enroll) + s(Top10perc) + s(Top25perc) +
+    s(F.Undergrad) + s(P.Undergrad) + s(Room.Board) + s(Books) +
+    s(Personal) + s(PhD) + s(Terminal) + s(S.F.Ratio) + 
+    s(perc.alumni) + s(Expend) + s(Grad.Rate),
+  data = train_data
+)
+
+summary(gam_model)
+plot.gam(gam_model, pages = 4)
+
+gam_predictions <- predict(gam_model, newdata = test_data, type = "response")
+
+gam_mse <- mean((gam_predictions - test_data$Outstate)^2)
+print(paste("Test MSE for GAM model:", round(gam_mse, 2)))
+```
+
+The GAM model captures nonlinear relationships in predicting Outstate, with key variables like Expend, Grad.Rate, and Room.Board showing distinct patterns. Expend has a strong effect—tuition rises rapidly at lower levels but stabilizes as spending increases. Grad.Rate exhibits a non-monotonic relationship, and Room.Board has a moderate positive impact. Variables like perc.alumni and Accept show weaker but still notable trends.  
+
+The test MSE for GAM is slightly lower than MARS, suggesting better performance in capturing complex relationships. The flexibility of GAM allows it to fit nonlinear patterns effectively, making it a strong choice for modeling tuition costs based on institutional characteristics.  
+
+### (d)
+
+I’d favor the MARS model over a linear model for predicting out-of-state tuition because it captures nonlinear relationships that a linear model would miss. The test MSE for MARS is lower, and variables like Expend and Grad.Rate show clear nonlinear effects, which MARS handles well with hinge functions. This flexibility leads to better predictive accuracy without assuming a strictly linear relationship.  
+
+That said, MARS isn’t always superior. It works best when relationships are nonlinear but structured enough to be approximated with piecewise functions. In cases where the data is truly linear or interpretability is key, a linear model may be the better choice. MARS can also overfit when the dataset is small or noisy. The decision depends on the data—if clear nonlinear patterns exist, MARS is worth considering; otherwise, a simpler model might be preferable.  
+

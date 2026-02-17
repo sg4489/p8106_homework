@@ -1,0 +1,188 @@
+---
+title: "p8106_hw5_sg4489"
+author: "sg4489"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE)
+library(tidyverse)
+library(caret)
+library(e1071)
+library(rpart.plot)
+library(ranger)
+library(cluster)
+library(factoextra)
+```
+
+## Problem 1
+
+```{r}
+set.seed(2025)
+auto_data <- read_csv("auto.csv", show_col_types = FALSE) |>
+  mutate(mpg_cat = factor(mpg_cat, levels = c("low", "high")))
+auto_index <- createDataPartition(auto_data$mpg_cat, p = 0.7, list = FALSE)
+train_auto <- auto_data[auto_index, ]
+test_auto  <- auto_data[-auto_index, ]
+ctrl <- trainControl(method = "cv", number = 10)  # 10-fold CV
+```
+
+### Problem 1(a)
+
+I fit a support vector classifier (SVC) using the `caret` package with a linear kernel (`svmLinear`) to classify whether a car has high or low gas mileage (mpg_cat).
+
+```{r}
+set.seed(2025)
+svm_model <- train(
+  mpg_cat ~ .,
+  data = train_auto,
+  method = "svmLinear",
+  tuneGrid = data.frame(C = exp(seq(-5,2,len = 50))), 
+  trControl = ctrl,
+  preProcess = c("center", "scale")
+)
+plot(svm_model, highlight = TRUE)
+```
+
+Using 10-fold cross-validation, we tuned the cost parameter C over a sequence of 50 values.
+
+The best-performing cost value selected was:
+
+```{r}
+# Show the best parameters
+svm_model$results |>
+  filter(C == svm_model$bestTune$C)
+```
+
+```{r}
+# Training error rate
+train_pred <- predict(svm_model, newdata = train_auto)
+train_cm <- confusionMatrix(train_pred, train_auto$mpg_cat)
+train_error <- 1 - train_cm$overall["Accuracy"]
+
+# Test error rate
+test_pred <- predict(svm_model, newdata = test_auto)
+test_cm <- confusionMatrix(test_pred, test_auto$mpg_cat)
+test_error <- 1 - test_cm$overall["Accuracy"]
+```
+
+The training error rate was `r round(train_error * 100, 2)`% and the test error rate was `r round(test_error * 100, 2)`%.
+
+### Problem 1(b)
+
+```{r}
+set.seed(2025)
+svmr_grid <- expand.grid(
+  C = exp(seq(1, 7, len = 50)),
+  sigma = exp(seq(-10, -2, len = 20))
+)
+
+svm_radial_model <- train(
+  mpg_cat ~ .,
+  data = train_auto,
+  method = "svmRadialSigma",
+  tuneGrid = svmr_grid,
+  trControl = ctrl,
+  preProcess = c("center", "scale")
+)
+```
+
+```{r}
+myCol <- rainbow(25)
+myPar <- list(superpose.symbol = list(col = myCol),
+superpose.line = list(col = myCol))
+plot(svm_radial_model, highlight = TRUE, par.settings = myPar)
+
+df <- svm_radial_model$results
+df$logC <- log(df$C)
+df$logSigma <- log(df$sigma)
+ggplot(df, aes(x = logSigma, y = logC, z = 1 - Accuracy)) +
+  geom_raster(aes(fill = 1 - Accuracy), interpolate = TRUE) +
+  scale_fill_distiller(palette = "YlGn", direction = 1) +
+  labs(
+    title = "Cross-Validation Error by log(C) and log(Sigma)",
+    x = "log(Sigma)", y = "log(C)", fill = "Error Rate"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+```
+
+```{r}
+# Show the best parameters
+svm_radial_model$bestTune
+```
+
+```{r}
+# Predict on training data
+train_pred_rbf <- predict(svm_radial_model, newdata = train_auto)
+train_cm_rbf <- confusionMatrix(train_pred_rbf, train_auto$mpg_cat)
+train_error_rbf <- 1 - train_cm_rbf$overall["Accuracy"]
+
+# Predict on test data
+test_pred_rbf <- predict(svm_radial_model, newdata = test_auto)
+test_cm_rbf <- confusionMatrix(test_pred_rbf, test_auto$mpg_cat)
+test_error_rbf <- 1 - test_cm_rbf$overall["Accuracy"]
+```
+
+The training error rate for the radial kernel SVM was `r round(train_error_rbf * 100, 2)`% and the test error rate was `r round(test_error_rbf * 100, 2)`%.
+
+## Problem 2
+
+```{r}
+library(ISLR)
+data("USArrests")
+USArrests_scaled <- scale(USArrests)
+```
+
+### Problem 2(a)
+
+```{r}
+hc_complete <- hclust(dist(USArrests), method = "complete")
+
+fviz_dend(hc_complete, k = 3, 
+          cex = 0.3, 
+          palette = "jco", 
+          color_labels_by_k = TRUE,
+          rect = TRUE,
+          rect_fill = TRUE,
+          rect_border = "jco",
+          labels_track_height = 2.5)
+```
+```{r}
+clusters <- cutree(hc_complete, k = 3)
+clustered_states <- data.frame(State = rownames(USArrests),
+                               Cluster = clusters)
+clustered_states |>
+  group_by(Cluster) |>
+  summarise(States = paste(State, collapse = ", "))
+```
+
+### Problem 2(b)
+
+```{r}
+hc_complete_scaled <- hclust(dist(USArrests_scaled), method = "complete")
+
+fviz_dend(hc_complete_scaled , k = 3, 
+          cex = 0.3, 
+          palette = "jco", 
+          color_labels_by_k = TRUE,
+          rect = TRUE,
+          rect_fill = TRUE,
+          rect_border = "jco",
+          labels_track_height = 2.5)
+```
+
+```{r}
+clusters_scaled <- cutree(hc_complete_scaled, k = 3)
+clustered_states_scaled <- data.frame(State = rownames(USArrests),
+                                      Cluster = clusters_scaled)
+
+clustered_states_scaled |>
+  group_by(Cluster) |>
+  summarise(States = paste(State, collapse = ", "))
+```
+
+Yes, I think the variables should be scaled. This is because the variables have different ranges—for example, Assault has much larger values than the others. Without scaling, those large-scale variables will dominate the distance calculation, which affects the fairness of the clustering. Scaling puts all variables on the same scale, so each contributes equally.
+
+From the results, we can clearly see that the clustering structure changes after scaling. Without scaling, the clusters mostly reflect the size of Assault, rather than considering all four variables together. Scaling helps us compare states more fairly, so I believe it’s an important step before performing hierarchical clustering.
+
